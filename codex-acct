@@ -7,6 +7,8 @@ without logging out, logging back in, or losing the conversation.
 
 Usage:
   codex-acct add <name>          register an account (opens the browser to log in)
+  codex-acct remove <name>       unregister an account and keep its files
+  codex-acct rename <old> <new>  change an account's name and keep its login and history
   codex-acct list                list accounts with email, plan and usage
   codex-acct use <name>          set the default account
   codex-acct share               merge every account's history into one
@@ -14,7 +16,7 @@ Usage:
                                  run codex with the default (or given) account
   codex-acct resume [--acct <name>] [id]
                                  resume a session, whichever account created it
-  codex-acct auto [codex args]   use the first account that still has quota
+  codex-acct auto [codex args]   use the account with the lowest primary usage
   codex-acct serve [--port N] [name]
                                  start a websocket app-server for hot-switching
   codex-acct tui [codex args]    open a TUI connected to that server
@@ -30,6 +32,7 @@ How it works:
   going under the new identity.
 """
 import base64
+import fcntl
 import json
 import os
 import re
@@ -39,7 +42,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 VERSION = "0.1.0"
 
@@ -90,15 +93,59 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
-def load_registry():
-    reg = read_json(REGISTRY)
+def read_registry():
+    try:
+        with open(REGISTRY) as f:
+            reg = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        die(f"could not read the account registry: {error}")
+    if not isinstance(reg, dict) or not isinstance(reg.get("accounts"), dict):
+        die("the account registry must contain an accounts object")
+    return reg
+
+
+@contextmanager
+def registry_lock():
+    os.makedirs(os.path.dirname(REGISTRY), exist_ok=True)
+    with open(REGISTRY + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def initialize_registry():
+    reg = read_registry()
     if reg is None:
         reg = {"default": "main", "accounts": {"main": ROOT}}
         write_json(REGISTRY, reg)
     return reg
 
 
+def load_registry():
+    reg = read_registry()
+    if reg is not None:
+        return reg
+    with registry_lock():
+        return initialize_registry()
+
+
+@contextmanager
+def edit_registry():
+    with registry_lock():
+        reg = initialize_registry()
+        yield reg
+        write_json(REGISTRY, reg)
+
+
+def check_account_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+        die("account name must start with a letter or digit and may contain '.', '_' and '-'")
+
+
 def home_of(reg, name):
+    if name is None:
+        die("no default account. Register one with: codex-acct add <name>")
     if name not in reg["accounts"]:
         die(f"unknown account '{name}'. See: codex-acct list")
     return reg["accounts"][name]
@@ -237,7 +284,19 @@ class Rpc:
         return r
 
 
-def query_account(home, timeout=25):
+def query_account(home, timeout=25, attempts=3):
+    """Read account usage, retrying transient connection failures."""
+    for attempt in range(attempts):
+        result = _query_account_once(home, timeout)
+        error = (result.get("error") or "").lower()
+        if not any(s in error for s in ("error sending request", "connection reset", "timed out", "timeout")):
+            return result
+        if attempt + 1 < attempts:
+            time.sleep(0.5 * (attempt + 1))
+    return result
+
+
+def _query_account_once(home, timeout=25):
     """Read email, plan and usage of one account with a throwaway app-server."""
     reqs = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -453,8 +512,10 @@ def cmd_list(args):
         elif info["used"] is not None:
             usage = f"{info['used']}% used"
         else:
-            usage = "-"
+            usage = "unavailable"
         print(f"{mark:2} {name:12} {email:30} {plan:7} {usage:10} {home}")
+        if info["error"]:
+            print(f"    {name}: could not read account or usage: {info['error']}", file=sys.stderr)
     return 0
 
 
@@ -462,12 +523,17 @@ def cmd_add(args):
     if not args:
         die("usage: codex-acct add <name>")
     name = args[0]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
-        die("account name may only contain letters, digits, '.', '_' and '-'")
+    check_account_name(name)
     reg = load_registry()
     if name in reg["accounts"]:
         die(f"account '{name}' already exists")
-    home = os.path.expanduser(f"~/.codex-{name}")
+    base = f"{ROOT}-{name}"
+    home = base
+    occupied = {os.path.realpath(path) for path in reg["accounts"].values()}
+    suffix = 2
+    while os.path.realpath(home) in occupied:
+        home = f"{base}-{suffix}"
+        suffix += 1
     os.makedirs(home, exist_ok=True)
     cfg = os.path.join(ROOT, "config.toml")
     if os.path.exists(cfg) and not os.path.exists(os.path.join(home, "config.toml")):
@@ -475,12 +541,60 @@ def cmd_add(args):
     print(f"logging in account '{name}' (a browser window will open)...")
     if subprocess.call(["codex", "login"], env=codex_env(home)) != 0:
         die("login failed or was cancelled")
-    reg["accounts"][name] = home
-    write_json(REGISTRY, reg)
+    with edit_registry() as reg:
+        if name in reg["accounts"]:
+            die(f"account '{name}' already exists")
+        if any(os.path.realpath(path) == os.path.realpath(home) for path in reg["accounts"].values()):
+            die("another account now uses this login directory. Retry the registration.")
+        reg["accounts"][name] = home
+        if reg.get("default") not in reg["accounts"]:
+            reg["default"] = name
     print(f"\ndone. account '{name}' registered.")
     print("  share history : codex-acct share")
     print(f"  use it now    : codex-acct run --acct {name}")
     return 0
+
+
+def cmd_remove(args):
+    if len(args) != 1:
+        die("usage: codex-acct remove <name>")
+    name = args[0]
+    with edit_registry() as reg:
+        home_of(reg, name)
+        accounts = reg["accounts"]
+        del accounts[name]
+        if reg.get("default") == name:
+            reg["default"] = next(
+                (alias for alias, home in accounts.items() if os.path.isfile(os.path.join(home, "auth.json"))),
+                next(iter(accounts), None),
+            )
+    print(f"Removed '{name}' from the account list. Its files are kept.")
+    return 0
+
+
+def cmd_rename(args):
+    if len(args) != 2:
+        die("usage: codex-acct rename <old> <new>")
+    old, new = args
+    check_account_name(new)
+    with edit_registry() as reg:
+        home_of(reg, old)
+        if old != new and new in reg["accounts"]:
+            die(f"account '{new}' already exists")
+        reg["accounts"] = {new if alias == old else alias: home for alias, home in reg["accounts"].items()}
+        if reg.get("default") == old:
+            reg["default"] = new
+    print(f"Renamed '{old}' to '{new}'.")
+    return 0
+
+
+def set_default_account(name, expected_home=None):
+    with edit_registry() as reg:
+        home = home_of(reg, name)
+        if expected_home is not None and home != expected_home:
+            die(f"account '{name}' changed. Check the account list and retry.")
+        reg["default"] = name
+    return home
 
 
 def do_switch(name, reg):
@@ -525,8 +639,7 @@ def do_switch(name, reg):
         chk = r.call("account/read")
         acct = ((chk or {}).get("result") or {}).get("account") or {}
 
-    reg["default"] = name
-    write_json(REGISTRY, reg)
+    set_default_account(name, expected_home=home)
     print(f"✓ switched to '{name}' ({acct.get('email') or '?'}), session still running")
     return 0
 
@@ -546,16 +659,24 @@ def cmd_switch(args):
 
 
 def pick_available(reg):
-    """First account (default first) that is logged in and has quota left."""
+    """Pick the lowest known primary usage; prefer the default on a tie."""
     default = reg.get("default")
     order = [default] + [n for n in reg["accounts"] if n != default]
+    candidates = []
+    unknown = []
     for name in order:
         if name not in reg["accounts"]:
             continue
         info = query_account(reg["accounts"][name])
-        if info["logged_in"] and not info["limit_reached"]:
-            return name, info
-    return None, None
+        used = info.get("used")
+        valid = isinstance(used, (int, float)) and not isinstance(used, bool) and 0 <= used <= 100
+        if info.get("error") or (info["logged_in"] and not info["limit_reached"] and not valid):
+            unknown.append(name)
+        elif info["logged_in"] and not info["limit_reached"] and used < 100:
+            candidates.append((name, info))
+    if unknown:
+        die(f"cannot compare usage for: {', '.join(unknown)}; run codex-acct list and retry")
+    return min(candidates, key=lambda item: item[1]["used"], default=(None, None))
 
 
 def cmd_auto(args):
@@ -567,15 +688,14 @@ def cmd_auto(args):
     reg = load_registry()
     name, info = pick_available(reg)
     if not name:
-        die("every account is rate-limited or logged out")
+        die("no usable account with known primary usage; check login and rate limits with codex-acct list")
     print(f"[codex-acct] using '{name}' ({info['used']}% used)", file=sys.stderr)
 
     if find_server():
         return do_switch(name, reg)
 
-    reg["default"] = name
-    write_json(REGISTRY, reg)
-    return subprocess.call(["codex"] + args, env=codex_env(home_of(reg, name)))
+    home = set_default_account(name, expected_home=home_of(reg, name))
+    return subprocess.call(["codex"] + args, env=codex_env(home))
 
 
 def cmd_status(args):
@@ -627,10 +747,7 @@ def cmd_share(args):
 def cmd_use(args):
     if not args:
         die("usage: codex-acct use <name>")
-    reg = load_registry()
-    home_of(reg, args[0])
-    reg["default"] = args[0]
-    write_json(REGISTRY, reg)
+    set_default_account(args[0])
     print(f"default -> {args[0]}")
     return 0
 
@@ -667,7 +784,7 @@ def cmd_serve(args):
 
     url = f"ws://127.0.0.1:{port}"
     write_json(STATE, {"ws_url": url, "token_file": tokfile,
-                       "pid": os.getpid(), "account": name, "port": port})
+                       "pid": os.getpid(), "account": name, "home": home, "port": port})
 
     print(f"app-server : {url}   (starting account: {name})")
     print(f"token file : {tokfile}")
@@ -697,16 +814,20 @@ def cmd_tui(args):
             "  terminal 1: codex-acct serve\n"
             "  terminal 2: codex-acct tui")
     url, token = server
-    name = read_json(STATE, {}).get("account") or reg.get("default")
+    state = read_json(STATE, {})
+    name = state.get("account") or reg.get("default")
+    home = state.get("home") or home_of(reg, name)
     return subprocess.call([
         "codex", "--remote", url,
         "--remote-auth-token-env", "CODEX_ACCT_TOKEN",
-    ] + args, env=codex_env(home_of(reg, name), CODEX_ACCT_TOKEN=token))
+    ] + args, env=codex_env(home, CODEX_ACCT_TOKEN=token))
 
 
 COMMANDS = {
     "list": cmd_list, "ls": cmd_list,
     "add": cmd_add,
+    "remove": cmd_remove,
+    "rename": cmd_rename,
     "use": cmd_use,
     "share": cmd_share,
     "run": cmd_run,

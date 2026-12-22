@@ -29,7 +29,7 @@ Codex CLI cuma menyimpan **satu** login per `CODEX_HOME` (`~/.codex/auth.json`).
 
 - 🔁 **Resume dari mana saja.** Sesi yang dimulai di akun A bisa dilanjutkan di akun B dengan `codex-acct resume <id>`.
 - ⚡ **Hot-switch.** Ganti akun di sesi TUI yang *sedang jalan* tanpa restart. Thread-nya tetap hidup.
-- 🤖 **Pilih otomatis.** `codex-acct auto` mengecek pemakaian semua akun dan memakai akun pertama yang kuotanya masih ada.
+- 🤖 **Pilih otomatis.** `codex-acct auto` membandingkan persentase pemakaian primary semua akun dan memilih yang paling rendah. Jika data pemakaian tidak tersedia, pemilihan dihentikan agar tidak memakai data yang tidak lengkap; jika sama, akun default dipilih.
 - 📦 **Tanpa dependency tambahan.** Satu script Python plus bridge Node kecil. Tidak perlu install apa pun dari pip atau npm.
 
 ## Mulai cepat
@@ -123,12 +123,14 @@ codex-acct auto            # atau: codex-acct switch second
 | Perintah | Fungsi |
 |---|---|
 | `codex-acct add <nama>` | Daftarkan akun di `~/.codex-<nama>` dan buka browser untuk login |
+| `codex-acct remove <nama>` | Cabut akun dari daftar dan simpan file lokalnya |
+| `codex-acct rename <lama> <baru>` | Ganti nama akun sambil mempertahankan login, riwayat, dan status sebagai akun default |
 | `codex-acct list` (`ls`) | Daftar akun dengan email, plan, dan pemakaian. `*` menandai default |
 | `codex-acct use <nama>` | Set akun default |
 | `codex-acct share` | Satukan history semua akun ke `~/.codex` lalu link balik. Aman dijalankan ulang |
 | `codex-acct run [--acct <nama>] [args]` | Jalankan `codex [args]` dengan akun default (atau akun tertentu) |
 | `codex-acct resume [--acct <nama>] [id]` | Resume sesi, dari akun mana pun sesi itu dibuat |
-| `codex-acct auto [args]` | Pakai akun pertama yang kuotanya ada. Hot-switch kalau server jalan, kalau tidak jalankan `codex [args]` |
+| `codex-acct auto [args]` | Pakai akun dengan persentase pemakaian primary terendah yang diketahui. Hot-switch kalau server jalan, kalau tidak jalankan `codex [args]` |
 | `codex-acct serve [--port N] [nama]` | Jalankan app-server websocket di `ws://127.0.0.1:8791` |
 | `codex-acct tui [args]` | Buka TUI Codex yang terhubung ke server itu |
 | `codex-acct switch <nama>` (`sw`) | Hot-switch server ke akun lain |

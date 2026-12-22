@@ -29,7 +29,7 @@ Codex CLI keeps **one** login per `CODEX_HOME` (`~/.codex/auth.json`). If your a
 
 - 🔁 **Resume anywhere.** A session started on account A can be resumed on account B with `codex-acct resume <id>`.
 - ⚡ **Hot-switch.** Change the account of a *running* TUI session without restarting it. The thread stays alive.
-- 🤖 **Auto-pick.** `codex-acct auto` checks every account's usage and uses the first one with quota left.
+- 🤖 **Auto-pick.** `codex-acct auto` checks every account and picks the lowest primary usage percentage. If usage cannot be read, selection stops rather than comparing incomplete data; the default wins ties.
 - 📦 **No dependencies to install.** One Python script plus a tiny Node bridge. Nothing from pip or npm.
 
 ## Quick start
@@ -123,12 +123,14 @@ codex-acct auto            # or: codex-acct switch second
 | Command | What it does |
 |---|---|
 | `codex-acct add <name>` | Register an account in `~/.codex-<name>` and open the browser to log in |
+| `codex-acct remove <name>` | Unregister an account and keep its local files |
+| `codex-acct rename <old> <new>` | Change an account's name and keep its login, history, and default status |
 | `codex-acct list` (`ls`) | List accounts with email, plan and usage. `*` marks the default |
 | `codex-acct use <name>` | Set the default account |
 | `codex-acct share` | Merge every account's history into `~/.codex` and link it back. Safe to run again |
 | `codex-acct run [--acct <name>] [args]` | Run `codex [args]` with the default (or given) account |
 | `codex-acct resume [--acct <name>] [id]` | Resume a session, whichever account created it |
-| `codex-acct auto [args]` | Use the first account with quota left. Hot-switches if a server is running, otherwise starts `codex [args]` |
+| `codex-acct auto [args]` | Use the account with the lowest known primary usage percentage. Hot-switches if a server is running, otherwise starts `codex [args]` |
 | `codex-acct serve [--port N] [name]` | Start a websocket app-server on `ws://127.0.0.1:8791` |
 | `codex-acct tui [args]` | Open the Codex TUI attached to that server |
 | `codex-acct switch <name>` (`sw`) | Hot-switch the server to another account |

@@ -6,7 +6,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stdout, redirect_stderr
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from io import StringIO
@@ -39,6 +39,149 @@ def write(path, text):
 def read(path):
     with open(path) as f:
         return f.read()
+
+
+class QueryAccountRetryTest(unittest.TestCase):
+    def test_retries_transient_connection_errors(self):
+        failed = {"error": "failed to fetch: error sending request"}
+        success = {"error": None, "used": 3}
+        with mock.patch.object(ca, "_query_account_once", side_effect=[failed, success]) as query, \
+             mock.patch.object(ca.time, "sleep"):
+            self.assertEqual(ca.query_account("/test"), success)
+            self.assertEqual(query.call_count, 2)
+
+    def test_does_not_retry_auth_errors(self):
+        failed = {"error": "authentication required"}
+        with mock.patch.object(ca, "_query_account_once", return_value=failed) as query:
+            self.assertEqual(ca.query_account("/test"), failed)
+            self.assertEqual(query.call_count, 1)
+
+    def test_stops_after_three_failures(self):
+        failed = {"error": "connection reset"}
+        with mock.patch.object(ca, "_query_account_once", return_value=failed) as query, \
+             mock.patch.object(ca.time, "sleep"):
+            self.assertEqual(ca.query_account("/test"), failed)
+            self.assertEqual(query.call_count, 3)
+
+
+class ListTest(unittest.TestCase):
+    def test_usage_error_is_visible(self):
+        reg = {"default": "main", "accounts": {"main": "/main"}}
+        info = {"email": "test@example.com", "plan": "plus", "used": None,
+                "logged_in": True, "limit_reached": False, "error": "request failed"}
+        out, err = StringIO(), StringIO()
+        from contextlib import redirect_stderr
+        with mock.patch.object(ca, "load_registry", return_value=reg), \
+             mock.patch.object(ca, "query_account", return_value=info), \
+             redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(ca.cmd_list([]), 0)
+        self.assertIn("unavailable", out.getvalue())
+        self.assertIn("request failed", err.getvalue())
+
+
+class PickAvailableTest(unittest.TestCase):
+    def setUp(self):
+        self.reg = {"default": "main", "accounts": {"main": "/main", "second": "/second"}}
+
+    def pick(self, responses):
+        with mock.patch.object(ca, "query_account", side_effect=lambda home: responses[home]):
+            return ca.pick_available(self.reg)[0]
+
+    @staticmethod
+    def info(used, logged_in=True, limited=False):
+        return {"used": used, "logged_in": logged_in, "limit_reached": limited}
+
+    def test_picks_lowest_usage_even_when_default_has_quota(self):
+        self.assertEqual(self.pick({"/main": self.info(35), "/second": self.info(0)}), "second")
+
+    def test_tie_prefers_default(self):
+        self.assertEqual(self.pick({"/main": self.info(10), "/second": self.info(10)}), "main")
+
+    def test_missing_usage_stops_comparison(self):
+        from contextlib import redirect_stderr
+        for other in (self.info(0, limited=True), self.info(45)):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.pick({"/main": self.info(None), "/second": other})
+
+    def test_query_error_stops_comparison(self):
+        from contextlib import redirect_stderr
+        unknown = dict(self.info(None, logged_in=False), error="request failed")
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            self.pick({"/main": self.info(34), "/second": unknown})
+
+    def test_skips_logged_out_and_full_accounts(self):
+        self.assertIsNone(self.pick({"/main": self.info(0, logged_in=False), "/second": self.info(100)}))
+
+
+class RegistryCommandTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = os.path.join(scratch.name, ".codex")
+        self.registry = os.path.join(self.root, "accounts.json")
+        self.state = os.path.join(self.root, "acct-state.json")
+        self.second = self.root + "-second"
+        patcher = mock.patch.multiple(ca, ROOT=self.root, REGISTRY=self.registry, STATE=self.state)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        write(self.registry, json.dumps({
+            "default": "second", "accounts": {"main": self.root, "second": self.second},
+        }))
+        write(os.path.join(self.second, "sessions/thread.jsonl"), "fixture history")
+
+    def run_command(self, *args):
+        with redirect_stdout(StringIO()):
+            return ca.main(list(args))
+
+    def test_rename_keeps_directory_login_order_and_default(self):
+        login = os.path.join(self.second, "auth.json")
+        write(login, "fixture login")
+        self.assertEqual(self.run_command("rename", "second", "work"), 0)
+        reg = ca.load_registry()
+        self.assertEqual(reg["default"], "work")
+        self.assertEqual(list(reg["accounts"].items()), [("main", self.root), ("work", self.second)])
+        self.assertEqual(read(login), "fixture login")
+        self.assertEqual(read(os.path.join(self.second, "sessions/thread.jsonl")), "fixture history")
+
+    def test_remove_default_and_last_account_keep_local_files(self):
+        self.run_command("remove", "second")
+        self.assertEqual(ca.load_registry(), {"default": "main", "accounts": {"main": self.root}})
+        self.run_command("remove", "main")
+        self.assertEqual(ca.load_registry(), {"default": None, "accounts": {}})
+        self.assertEqual(read(os.path.join(self.second, "sessions/thread.jsonl")), "fixture history")
+        with mock.patch.object(ca.subprocess, "call", return_value=0):
+            self.run_command("add", "fresh")
+        self.assertEqual(ca.load_registry()["default"], "fresh")
+
+    def test_invalid_requests_leave_registry_intact(self):
+        original = read(self.registry)
+        for args in [("remove", "unknown"), ("rename", "second", "main"), ("rename", "second", "../bad")]:
+            with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.run_command(*args)
+        self.assertEqual(read(self.registry), original)
+
+    def test_invalid_registry_is_not_overwritten(self):
+        write(self.registry, "null")
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            self.run_command("rename", "main", "work")
+        self.assertEqual(read(self.registry), "null")
+
+    def test_reusing_an_old_name_uses_a_separate_login_directory(self):
+        self.run_command("rename", "second", "work")
+        with mock.patch.object(ca.subprocess, "call", return_value=0) as login:
+            self.run_command("add", "second")
+        reg = ca.load_registry()
+        self.assertEqual(reg["accounts"]["work"], self.second)
+        self.assertEqual(reg["accounts"]["second"], self.second + "-2")
+        self.assertEqual(login.call_args.kwargs["env"]["CODEX_HOME"], self.second + "-2")
+
+    def test_tui_uses_server_directory_after_a_rename(self):
+        ca.write_json(self.state, {"account": "second", "home": self.second})
+        self.run_command("rename", "second", "work")
+        with mock.patch.object(ca, "find_server", return_value=("ws://localhost", "fixture")), \
+             mock.patch.object(ca.subprocess, "call", return_value=0) as client:
+            self.run_command("tui")
+        self.assertEqual(client.call_args.kwargs["env"]["CODEX_HOME"], self.second)
 
 
 class ShareTest(unittest.TestCase):
